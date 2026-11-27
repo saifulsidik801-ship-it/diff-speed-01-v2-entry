@@ -14,8 +14,17 @@
 ;;   0x2210000 ids A (256 KiB)            0x66F0000 output (8 MiB)
 ;;   0x2250000 ids B (256 KiB)            0x6EF0000 constant strings
 ;;   0x2290000 hash table (4 MiB, 262144 slots x 16 B)
+;;   0x6F00000 anchor scratch (see $anchorDiff): cntA/cntB/firstB (256 KiB each),
+;;     anchors (512 KiB), bitLen/bitWho (256 KiB each), dp/prev (256 KiB each),
+;;     chain (512 KiB), runs (96 KiB), gap run slots in mid/full/changes buffers.
 ;; Line table entry: +0 start u32, +4 len u32, +8 hash u32, +12 flags u32 (bit0 = ends with newline).
 ;; Hash slot: +0 hash u32, +4 start u32, +8 len u32, +12 id u32 (0xFFFFFFFF = empty).
+;; Anchor scratch addresses (fixed):
+;;   0x6F00000 cntA (u32 x 65536)   0x7040000 bitLen (u32 x 65536)
+;;   0x6F40000 cntB (u32 x 65536)   0x7080000 bitWho (i32 x 65536)
+;;   0x6F80000 firstB (i32 x 65536) 0x70C0000 dp (u32 x 65536)
+;;   0x6FC0000 anchors (i32 x 2 x 65536) 0x7100000 prev (i32 x 65536)
+;;   0x7140000 chain (i32 x 2 x 65536)   0x71C0000 runs (i32 x 3 x 8192)
 (module
   (memory (export "memory") 1824 4096)
 
@@ -654,6 +663,515 @@
         (br $hl)))
     (local.get $o))
 
+  ;; Gap Myers helper: runs for the id rectangle (aPtr[0..n), bPtr[0..m)) into
+  ;; runsPtr. Handles empty sides directly; otherwise delegates to $myers.
+  ;; Returns run count, or -1 when $myers fails.
+  (func $gapRuns (param $a i32) (param $n i32) (param $b i32) (param $m i32) (param $runs i32) (result i32)
+    (if (result i32) (i32.and (i32.eqz (local.get $n)) (i32.eqz (local.get $m)))
+      (then (i32.const 0))
+      (else
+        (if (result i32) (i32.eqz (local.get $n))
+          (then
+            (i32.store (local.get $runs) (i32.const 2))
+            (i32.store (i32.add (local.get $runs) (i32.const 4)) (local.get $m))
+            (i32.const 1))
+          (else
+            (if (result i32) (i32.eqz (local.get $m))
+              (then
+                (i32.store (local.get $runs) (i32.const 1))
+                (i32.store (i32.add (local.get $runs) (i32.const 4)) (local.get $n))
+                (i32.const 1))
+              (else (call $myers (local.get $a) (local.get $n) (local.get $b) (local.get $m) (local.get $runs)))))))))
+
+  ;; Sum of non-keep counts in a run list (its D).
+  (func $runsD (param $runs i32) (param $rc i32) (result i32)
+    (local $i i32) (local $d i32)
+    (local.set $i (i32.const 0)) (local.set $d (i32.const 0))
+    (block $done
+      (loop $l
+        (br_if $done (i32.ge_u (local.get $i) (local.get $rc)))
+        (if (i32.ne (i32.load (i32.add (local.get $runs) (i32.mul (local.get $i) (i32.const 8)))) (i32.const 0))
+          (then (local.set $d (i32.add (local.get $d) (i32.load (i32.add (local.get $runs) (i32.add (i32.mul (local.get $i) (i32.const 8)) (i32.const 4))))))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $l)))
+    (local.get $d))
+
+  ;; Are two run lists identical (same count, same kind+count pairs)?
+  (func $runsEq (param $a i32) (param $an i32) (param $b i32) (param $bn i32) (result i32)
+    (local $i i32)
+    (if (i32.ne (local.get $an) (local.get $bn)) (then (return (i32.const 0))))
+    (local.set $i (i32.const 0))
+    (block $done
+      (loop $l
+        (br_if $done (i32.ge_u (local.get $i) (local.get $an)))
+        (if (i32.or
+              (i32.ne (i32.load (i32.add (local.get $a) (i32.mul (local.get $i) (i32.const 8)))) (i32.load (i32.add (local.get $b) (i32.mul (local.get $i) (i32.const 8)))))
+              (i32.ne (i32.load (i32.add (local.get $a) (i32.add (i32.mul (local.get $i) (i32.const 8)) (i32.const 4)))) (i32.load (i32.add (local.get $b) (i32.add (i32.mul (local.get $i) (i32.const 8)) (i32.const 4))))))
+          (then (return (i32.const 0))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $l)))
+    (i32.const 1))
+
+  ;; Build the split alignment [left..., [0,keepLen], right...] (merged) into
+  ;; $out; returns its run count.
+  (func $splitRuns (param $left i32) (param $ln i32) (param $keep i32) (param $right i32) (param $rn i32) (param $out i32) (result i32)
+    (local $i i32) (local $rc i32)
+    (local.set $rc (i32.const 0)) (local.set $i (i32.const 0))
+    (block $ld
+      (loop $ll
+        (br_if $ld (i32.ge_u (local.get $i) (local.get $ln)))
+        (local.set $rc (call $appendRun (local.get $out) (local.get $rc)
+          (i32.load (i32.add (local.get $left) (i32.mul (local.get $i) (i32.const 8))))
+          (i32.load (i32.add (local.get $left) (i32.add (i32.mul (local.get $i) (i32.const 8)) (i32.const 4))))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $ll)))
+    (local.set $rc (call $appendRun (local.get $out) (local.get $rc) (i32.const 0) (local.get $keep)))
+    (local.set $i (i32.const 0))
+    (block $rd
+      (loop $rl
+        (br_if $rd (i32.ge_u (local.get $i) (local.get $rn)))
+        (local.set $rc (call $appendRun (local.get $out) (local.get $rc)
+          (i32.load (i32.add (local.get $right) (i32.mul (local.get $i) (i32.const 8))))
+          (i32.load (i32.add (local.get $right) (i32.add (i32.mul (local.get $i) (i32.const 8)) (i32.const 4))))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $rl)))
+    (local.get $rc))
+
+  ;; Append one run to a run list, merging with the last run when same kind.
+  ;; Returns the new run count.
+  (func $appendRun (param $runs i32) (param $rc i32) (param $kind i32) (param $count i32) (result i32)
+    (if (result i32) (i32.and (i32.gt_u (local.get $rc) (i32.const 0))
+        (i32.eq (i32.load (i32.add (local.get $runs) (i32.mul (i32.sub (local.get $rc) (i32.const 1)) (i32.const 8)))) (local.get $kind)))
+      (then
+        (i32.store
+          (i32.add (local.get $runs) (i32.add (i32.mul (i32.sub (local.get $rc) (i32.const 1)) (i32.const 8)) (i32.const 4)))
+          (i32.add
+            (i32.load (i32.add (local.get $runs) (i32.add (i32.mul (i32.sub (local.get $rc) (i32.const 1)) (i32.const 8)) (i32.const 4))))
+            (local.get $count)))
+        (local.get $rc))
+      (else
+        (i32.store (i32.add (local.get $runs) (i32.mul (local.get $rc) (i32.const 8))) (local.get $kind))
+        (i32.store (i32.add (local.get $runs) (i32.add (i32.mul (local.get $rc) (i32.const 8)) (i32.const 4))) (local.get $count))
+        (i32.add (local.get $rc) (i32.const 1)))))
+
+  ;; Anchor diff (v3): run-collapsed unique-anchor LIS + Myers inside gaps.
+  ;; Same contract as $myers: writes runs (kind u32, count u32) to runsPtr,
+  ;; returns run count. Returns -2 when the anchor path cannot handle this
+  ;; input (caller falls back to full $myers); the anchor path never returns -1.
+  ;; Inputs are the MIDDLE id arrays (after global prefix/suffix strip).
+  ;; Method (validated 269/269 byte-identical vs the exact engine in JS):
+  ;;  unique-line anchors -> BIT LIS chain -> W=16 crossed-anchor drop ->
+  ;;  forward run extension -> monotonicity filter -> Pareto drop pass
+  ;;  (drop a run when the merged gap is strictly cheaper, or costs the same
+  ;;  but its Myers alignment differs from the split) -> gap Myers assembly.
+  (func $anchorDiff (param $a i32) (param $n i32) (param $b i32) (param $m i32) (param $nextId i32) (param $runs i32) (result i32)
+    (local $i i32) (local $j i32) (local $id i32) (local $nAnchors i32) (local $bestA i32)
+    (local $chainLen i32) (local $nRuns i32) (local $gen i32) (local $crossed i32)
+    (local $a1 i32) (local $b1 i32) (local $len i32) (local $na1 i32) (local $nb1 i32)
+    (local $best i32) (local $who i32) (local $idx i32) (local $tmp i32) (local $tmp2 i32)
+    (local $d i32) (local $t i32) (local $x i32) (local $y i32) (local $w i32) (local $r i32)
+    (local $pa i32) (local $pb i32) (local $outRc i32) (local $grc i32) (local $gi i32) (local $la0 i32) (local $lb0 i32) (local $llen i32)
+    (local $peA i32) (local $peB i32) (local $nsA i32) (local $nsB i32)
+    (local $lRc i32) (local $rRc i32) (local $mRc i32) (local $sRc i32)
+    (local $lD i32) (local $rD i32) (local $mD i32) (local $changed i32) (local $drop i32)
+    ;; caps: id-indexed arrays hold 65536 ids; BIT needs m <= 65534.
+    (if (i32.or (i32.gt_u (local.get $nextId) (i32.const 65536)) (i32.gt_u (local.get $m) (i32.const 65534)))
+      (then (return (i32.const -2))))
+    ;; counts + firstB
+    (memory.fill (i32.const 0x6F00000) (i32.const 0) (i32.const 262144))
+    (memory.fill (i32.const 0x6F40000) (i32.const 0) (i32.const 262144))
+    (memory.fill (i32.const 0x6F80000) (i32.const 255) (i32.const 262144))
+    (local.set $i (i32.const 0))
+    (block $cAdone
+      (loop $cA
+        (br_if $cAdone (i32.ge_u (local.get $i) (local.get $n)))
+        (local.set $id (i32.load (i32.add (local.get $a) (i32.mul (local.get $i) (i32.const 4)))))
+        (i32.store (i32.add (i32.const 0x6F00000) (i32.mul (local.get $id) (i32.const 4)))
+          (i32.add (i32.load (i32.add (i32.const 0x6F00000) (i32.mul (local.get $id) (i32.const 4)))) (i32.const 1)))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $cA)))
+    (local.set $j (i32.const 0))
+    (block $cBdone
+      (loop $cB
+        (br_if $cBdone (i32.ge_u (local.get $j) (local.get $m)))
+        (local.set $id (i32.load (i32.add (local.get $b) (i32.mul (local.get $j) (i32.const 4)))))
+        (i32.store (i32.add (i32.const 0x6F40000) (i32.mul (local.get $id) (i32.const 4)))
+          (i32.add (i32.load (i32.add (i32.const 0x6F40000) (i32.mul (local.get $id) (i32.const 4)))) (i32.const 1)))
+        (if (i32.eq (i32.load (i32.add (i32.const 0x6F80000) (i32.mul (local.get $id) (i32.const 4)))) (i32.const -1))
+          (then (i32.store (i32.add (i32.const 0x6F80000) (i32.mul (local.get $id) (i32.const 4))) (local.get $j))))
+        (local.set $j (i32.add (local.get $j) (i32.const 1)))
+        (br $cB)))
+    ;; anchors: unique in both (cntA==1 && cntB==1), in increasing i order
+    (local.set $nAnchors (i32.const 0))
+    (local.set $i (i32.const 0))
+    (block $anDone
+      (loop $an
+        (br_if $anDone (i32.ge_u (local.get $i) (local.get $n)))
+        (local.set $id (i32.load (i32.add (local.get $a) (i32.mul (local.get $i) (i32.const 4)))))
+        (if (i32.and
+              (i32.eq (i32.load (i32.add (i32.const 0x6F00000) (i32.mul (local.get $id) (i32.const 4)))) (i32.const 1))
+              (i32.eq (i32.load (i32.add (i32.const 0x6F40000) (i32.mul (local.get $id) (i32.const 4)))) (i32.const 1)))
+          (then
+            (i32.store (i32.add (i32.const 0x6FC0000) (i32.mul (local.get $nAnchors) (i32.const 8))) (local.get $i))
+            (i32.store (i32.add (i32.const 0x6FC0000) (i32.add (i32.mul (local.get $nAnchors) (i32.const 8)) (i32.const 4)))
+              (i32.load (i32.add (i32.const 0x6F80000) (i32.mul (local.get $id) (i32.const 4)))))
+            (local.set $nAnchors (i32.add (local.get $nAnchors) (i32.const 1)))))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $an)))
+    ;; BIT LIS over anchors (direct j indexing; bit index = j+1; query prefix j).
+    (memory.fill (i32.const 0x7040000) (i32.const 0) (i32.const 262144))
+    (memory.fill (i32.const 0x7080000) (i32.const 255) (i32.const 262144))
+    (local.set $i (i32.const 0))
+    (block $lisDone
+      (loop $lis
+        (br_if $lisDone (i32.ge_u (local.get $i) (local.get $nAnchors)))
+        (local.set $j (i32.load (i32.add (i32.const 0x6FC0000) (i32.add (i32.mul (local.get $i) (i32.const 8)) (i32.const 4)))))
+        (local.set $best (i32.const 0)) (local.set $who (i32.const -1))
+        (local.set $idx (local.get $j))
+        (block $qDone
+          (loop $q
+            (br_if $qDone (i32.eqz (local.get $idx)))
+            (local.set $tmp (i32.load (i32.add (i32.const 0x7040000) (i32.mul (local.get $idx) (i32.const 4)))))
+            (if (i32.gt_u (local.get $tmp) (local.get $best))
+              (then
+                (local.set $best (local.get $tmp))
+                (local.set $who (i32.load (i32.add (i32.const 0x7080000) (i32.mul (local.get $idx) (i32.const 4)))))))
+            (local.set $idx (i32.sub (local.get $idx) (i32.and (local.get $idx) (i32.sub (i32.const 0) (local.get $idx)))))
+            (br $q)))
+        (i32.store (i32.add (i32.const 0x70C0000) (i32.mul (local.get $i) (i32.const 4))) (i32.add (local.get $best) (i32.const 1)))
+        (i32.store (i32.add (i32.const 0x7100000) (i32.mul (local.get $i) (i32.const 4))) (local.get $who))
+        (local.set $idx (i32.add (local.get $j) (i32.const 1)))
+        (local.set $tmp2 (i32.add (local.get $best) (i32.const 1)))
+        (block $uDone
+          (loop $u
+            (br_if $uDone (i32.ge_u (local.get $idx) (i32.add (local.get $m) (i32.const 2))))
+            (if (i32.gt_u (local.get $tmp2) (i32.load (i32.add (i32.const 0x7040000) (i32.mul (local.get $idx) (i32.const 4)))))
+              (then
+                (i32.store (i32.add (i32.const 0x7040000) (i32.mul (local.get $idx) (i32.const 4))) (local.get $tmp2))
+                (i32.store (i32.add (i32.const 0x7080000) (i32.mul (local.get $idx) (i32.const 4))) (local.get $i))))
+            (local.set $idx (i32.add (local.get $idx) (i32.and (local.get $idx) (i32.sub (i32.const 0) (local.get $idx)))))
+            (br $u)))
+        (local.set $i (i32.add (local.get $i) (i32.const 1)))
+        (br $lis)))
+    ;; chain: argmax dp (first max wins), walk prev, reverse in place
+    (local.set $chainLen (i32.const 0))
+    (if (i32.gt_u (local.get $nAnchors) (i32.const 0))
+      (then
+        (local.set $bestA (i32.const 0))
+        (local.set $i (i32.const 1))
+        (block $baDone
+          (loop $ba
+            (br_if $baDone (i32.ge_u (local.get $i) (local.get $nAnchors)))
+            (if (i32.gt_u
+                  (i32.load (i32.add (i32.const 0x70C0000) (i32.mul (local.get $i) (i32.const 4))))
+                  (i32.load (i32.add (i32.const 0x70C0000) (i32.mul (local.get $bestA) (i32.const 4)))))
+              (then (local.set $bestA (local.get $i))))
+            (local.set $i (i32.add (local.get $i) (i32.const 1)))
+            (br $ba)))
+        (local.set $i (local.get $bestA))
+        (block $wkDone
+          (loop $wk
+            (br_if $wkDone (i32.lt_s (local.get $i) (i32.const 0)))
+            (i32.store (i32.add (i32.const 0x7140000) (i32.mul (local.get $chainLen) (i32.const 8)))
+              (i32.load (i32.add (i32.const 0x6FC0000) (i32.mul (local.get $i) (i32.const 8)))))
+            (i32.store (i32.add (i32.const 0x7140000) (i32.add (i32.mul (local.get $chainLen) (i32.const 8)) (i32.const 4)))
+              (i32.load (i32.add (i32.const 0x6FC0000) (i32.add (i32.mul (local.get $i) (i32.const 8)) (i32.const 4)))))
+            (local.set $chainLen (i32.add (local.get $chainLen) (i32.const 1)))
+            (local.set $i (i32.load (i32.add (i32.const 0x7100000) (i32.mul (local.get $i) (i32.const 4)))))
+            (br $wk)))
+        ;; reverse chain pairs in place
+        (local.set $i (i32.const 0))
+        (block $rvDone
+          (loop $rv
+            (br_if $rvDone (i32.ge_u (local.get $i) (i32.div_u (local.get $chainLen) (i32.const 2))))
+            (local.set $j (i32.sub (i32.sub (local.get $chainLen) (i32.const 1)) (local.get $i)))
+            (local.set $tmp (i32.load (i32.add (i32.const 0x7140000) (i32.mul (local.get $i) (i32.const 8)))))
+            (local.set $tmp2 (i32.load (i32.add (i32.const 0x7140000) (i32.add (i32.mul (local.get $i) (i32.const 8)) (i32.const 4)))))
+            (i32.store (i32.add (i32.const 0x7140000) (i32.mul (local.get $i) (i32.const 8)))
+              (i32.load (i32.add (i32.const 0x7140000) (i32.mul (local.get $j) (i32.const 8)))))
+            (i32.store (i32.add (i32.const 0x7140000) (i32.add (i32.mul (local.get $i) (i32.const 8)) (i32.const 4)))
+              (i32.load (i32.add (i32.const 0x7140000) (i32.add (i32.mul (local.get $j) (i32.const 8)) (i32.const 4)))))
+            (i32.store (i32.add (i32.const 0x7140000) (i32.mul (local.get $j) (i32.const 8))) (local.get $tmp))
+            (i32.store (i32.add (i32.const 0x7140000) (i32.add (i32.mul (local.get $j) (i32.const 8)) (i32.const 4))) (local.get $tmp2))
+            (local.set $i (i32.add (local.get $i) (i32.const 1)))
+            (br $rv)))))
+    ;; Chain buffer holds 65,536 pairs; the full unique-anchor chain is
+    ;; 15-22k on practice cases, thinned to ~5-7k by the W=16 drop below.
+    (if (i32.gt_u (local.get $chainLen) (i32.const 65536)) (then (return (i32.const -2))))
+    ;; W=16 crossed-anchor drop: drop (i,j) when some A[i-d]==B[j+d'] for d,d' in 1..16.
+    ;; Mark array = cntA region (dead now), generation-stamped per anchor.
+    (memory.fill (i32.const 0x6F00000) (i32.const 0) (i32.const 262144))
+    (local.set $w (i32.const 0))
+    (local.set $r (i32.const 0))
+    (block $wdDone
+      (loop $wd
+        (br_if $wdDone (i32.ge_u (local.get $r) (local.get $chainLen)))
+        (local.set $x (i32.load (i32.add (i32.const 0x7140000) (i32.mul (local.get $r) (i32.const 8)))))
+        (local.set $y (i32.load (i32.add (i32.const 0x7140000) (i32.add (i32.mul (local.get $r) (i32.const 8)) (i32.const 4)))))
+        (local.set $gen (i32.add (local.get $r) (i32.const 1)))
+        (local.set $t (i32.const 1))
+        (block $mkDone
+          (loop $mk
+            (br_if $mkDone (i32.or (i32.gt_u (local.get $t) (i32.const 16)) (i32.ge_u (i32.add (local.get $y) (local.get $t)) (local.get $m))))
+            (local.set $id (i32.load (i32.add (local.get $b) (i32.mul (i32.add (local.get $y) (local.get $t)) (i32.const 4)))))
+            (i32.store (i32.add (i32.const 0x6F00000) (i32.mul (local.get $id) (i32.const 4))) (local.get $gen))
+            (local.set $t (i32.add (local.get $t) (i32.const 1)))
+            (br $mk)))
+        (local.set $crossed (i32.const 0))
+        (local.set $d (i32.const 1))
+        (block $ckDone
+          (loop $ck
+            (br_if $ckDone (i32.or (i32.gt_u (local.get $d) (i32.const 16)) (i32.lt_s (i32.sub (local.get $x) (local.get $d)) (i32.const 0))))
+            (local.set $id (i32.load (i32.add (local.get $a) (i32.mul (i32.sub (local.get $x) (local.get $d)) (i32.const 4)))))
+            (if (i32.eq (i32.load (i32.add (i32.const 0x6F00000) (i32.mul (local.get $id) (i32.const 4)))) (local.get $gen))
+              (then (local.set $crossed (i32.const 1)) (br $ckDone)))
+            (local.set $d (i32.add (local.get $d) (i32.const 1)))
+            (br $ck)))
+        (if (i32.eqz (local.get $crossed))
+          (then
+            (i32.store (i32.add (i32.const 0x7140000) (i32.mul (local.get $w) (i32.const 8))) (local.get $x))
+            (i32.store (i32.add (i32.const 0x7140000) (i32.add (i32.mul (local.get $w) (i32.const 8)) (i32.const 4))) (local.get $y))
+            (local.set $w (i32.add (local.get $w) (i32.const 1)))))
+        (local.set $r (i32.add (local.get $r) (i32.const 1)))
+        (br $wd)))
+    (local.set $chainLen (local.get $w))
+    ;; forward run extension + merge (with the diagonal-aware skip: an anchor
+    ;; already inside the last run on the same diagonal adds nothing).
+    ;; The last run's (a0,b0,len) is kept in $la0/$lb0/$llen (reloaded each
+    ;; iteration) so the skip/merge tests stay flat, not deeply nested.
+    (local.set $nRuns (i32.const 0))
+    (local.set $r (i32.const 0))
+    (block $rxDone
+      (loop $rx
+        (br_if $rxDone (i32.ge_u (local.get $r) (local.get $chainLen)))
+        (local.set $x (i32.load (i32.add (i32.const 0x7140000) (i32.mul (local.get $r) (i32.const 8)))))
+        (local.set $y (i32.load (i32.add (i32.const 0x7140000) (i32.add (i32.mul (local.get $r) (i32.const 8)) (i32.const 4)))))
+        (if (i32.gt_u (local.get $nRuns) (i32.const 0))
+          (then
+            (local.set $la0 (i32.load (i32.add (i32.const 0x71C0000) (i32.mul (i32.sub (local.get $nRuns) (i32.const 1)) (i32.const 12)))))
+            (local.set $lb0 (i32.load (i32.add (i32.const 0x71C0000) (i32.add (i32.mul (i32.sub (local.get $nRuns) (i32.const 1)) (i32.const 12)) (i32.const 4)))))
+            (local.set $llen (i32.load (i32.add (i32.const 0x71C0000) (i32.add (i32.mul (i32.sub (local.get $nRuns) (i32.const 1)) (i32.const 12)) (i32.const 8)))))))
+        ;; skip when on the last run's diagonal and inside its span
+        (if (i32.and (i32.gt_u (local.get $nRuns) (i32.const 0))
+              (i32.and
+                (i32.eq (i32.sub (local.get $x) (local.get $y)) (i32.sub (local.get $la0) (local.get $lb0)))
+                (i32.and
+                  (i32.lt_u (local.get $x) (i32.add (local.get $la0) (local.get $llen)))
+                  (i32.lt_u (local.get $y) (i32.add (local.get $lb0) (local.get $llen))))))
+          (then
+            (local.set $r (i32.add (local.get $r) (i32.const 1)))
+            (br $rx)))
+        (local.set $a1 (i32.add (local.get $x) (i32.const 1)))
+        (local.set $b1 (i32.add (local.get $y) (i32.const 1)))
+        (block $exDone
+          (loop $ex
+            (br_if $exDone (i32.or (i32.ge_u (local.get $a1) (local.get $n)) (i32.ge_u (local.get $b1) (local.get $m))))
+            (br_if $exDone (i32.ne
+              (i32.load (i32.add (local.get $a) (i32.mul (local.get $a1) (i32.const 4))))
+              (i32.load (i32.add (local.get $b) (i32.mul (local.get $b1) (i32.const 4))))))
+            (local.set $a1 (i32.add (local.get $a1) (i32.const 1)))
+            (local.set $b1 (i32.add (local.get $b1) (i32.const 1)))
+            (br $ex)))
+        (local.set $len (i32.sub (local.get $a1) (local.get $x)))
+        ;; merge with the last run when the rectangle overlaps
+        (if (i32.and (i32.gt_u (local.get $nRuns) (i32.const 0))
+              (i32.and
+                (i32.le_u (local.get $x) (i32.add (local.get $la0) (local.get $llen)))
+                (i32.le_u (local.get $y) (i32.add (local.get $lb0) (local.get $llen)))))
+          (then
+            (local.set $na1 (local.get $a1))
+            (if (i32.gt_u (i32.add (local.get $la0) (local.get $llen)) (local.get $a1))
+              (then (local.set $na1 (i32.add (local.get $la0) (local.get $llen)))))
+            (local.set $nb1 (local.get $b1))
+            (if (i32.gt_u (i32.add (local.get $lb0) (local.get $llen)) (local.get $b1))
+              (then (local.set $nb1 (i32.add (local.get $lb0) (local.get $llen)))))
+            (if (i32.eq (i32.sub (local.get $na1) (local.get $la0)) (i32.sub (local.get $nb1) (local.get $lb0)))
+              (then
+                (i32.store (i32.add (i32.const 0x71C0000) (i32.add (i32.mul (i32.sub (local.get $nRuns) (i32.const 1)) (i32.const 12)) (i32.const 8)))
+                  (i32.sub (local.get $na1) (local.get $la0))))
+              (else
+                (if (i32.ge_u (local.get $nRuns) (i32.const 16384)) (then (return (i32.const -2))))
+                (i32.store (i32.add (i32.const 0x71C0000) (i32.mul (local.get $nRuns) (i32.const 12))) (local.get $x))
+                (i32.store (i32.add (i32.const 0x71C0000) (i32.add (i32.mul (local.get $nRuns) (i32.const 12)) (i32.const 4))) (local.get $y))
+                (i32.store (i32.add (i32.const 0x71C0000) (i32.add (i32.mul (local.get $nRuns) (i32.const 12)) (i32.const 8))) (local.get $len))
+                (local.set $nRuns (i32.add (local.get $nRuns) (i32.const 1))))))
+          (else
+            (if (i32.ge_u (local.get $nRuns) (i32.const 16384)) (then (return (i32.const -2))))
+            (i32.store (i32.add (i32.const 0x71C0000) (i32.mul (local.get $nRuns) (i32.const 12))) (local.get $x))
+            (i32.store (i32.add (i32.const 0x71C0000) (i32.add (i32.mul (local.get $nRuns) (i32.const 12)) (i32.const 4))) (local.get $y))
+            (i32.store (i32.add (i32.const 0x71C0000) (i32.add (i32.mul (local.get $nRuns) (i32.const 12)) (i32.const 8))) (local.get $len))
+            (local.set $nRuns (i32.add (local.get $nRuns) (i32.const 1)))))
+        (local.set $r (i32.add (local.get $r) (i32.const 1)))
+        (br $rx)))
+    ;; monotonicity filter: drop a run overlapping the previous run in A or B
+    (local.set $w (i32.const 0))
+    (local.set $r (i32.const 0))
+    (block $moDone
+      (loop $mo
+        (br_if $moDone (i32.ge_u (local.get $r) (local.get $nRuns)))
+        (local.set $x (i32.load (i32.add (i32.const 0x71C0000) (i32.mul (local.get $r) (i32.const 12)))))
+        (local.set $y (i32.load (i32.add (i32.const 0x71C0000) (i32.add (i32.mul (local.get $r) (i32.const 12)) (i32.const 4)))))
+        (local.set $len (i32.load (i32.add (i32.const 0x71C0000) (i32.add (i32.mul (local.get $r) (i32.const 12)) (i32.const 8)))))
+        (if (i32.gt_u (local.get $w) (i32.const 0))
+          (then
+            (local.set $la0 (i32.load (i32.add (i32.const 0x71C0000) (i32.mul (i32.sub (local.get $w) (i32.const 1)) (i32.const 12)))))
+            (local.set $lb0 (i32.load (i32.add (i32.const 0x71C0000) (i32.add (i32.mul (i32.sub (local.get $w) (i32.const 1)) (i32.const 12)) (i32.const 4)))))
+            (local.set $llen (i32.load (i32.add (i32.const 0x71C0000) (i32.add (i32.mul (i32.sub (local.get $w) (i32.const 1)) (i32.const 12)) (i32.const 8)))))))
+        (if (i32.and (i32.gt_u (local.get $w) (i32.const 0))
+              (i32.or
+                (i32.lt_u (local.get $x) (i32.add (local.get $la0) (local.get $llen)))
+                (i32.lt_u (local.get $y) (i32.add (local.get $lb0) (local.get $llen)))))
+          (then
+            ;; overlapping: skip
+          )
+          (else
+            (i32.store (i32.add (i32.const 0x71C0000) (i32.mul (local.get $w) (i32.const 12))) (local.get $x))
+            (i32.store (i32.add (i32.const 0x71C0000) (i32.add (i32.mul (local.get $w) (i32.const 12)) (i32.const 4))) (local.get $y))
+            (i32.store (i32.add (i32.const 0x71C0000) (i32.add (i32.mul (local.get $w) (i32.const 12)) (i32.const 8))) (local.get $len))
+            (local.set $w (i32.add (local.get $w) (i32.const 1)))))
+        (local.set $r (i32.add (local.get $r) (i32.const 1)))
+        (br $mo)))
+    (local.set $nRuns (local.get $w))
+    ;; Pareto drop pass (Edit B): a run is harmful when the merged gap Myers
+    ;; (prevEnd -> nextStart) is strictly cheaper than the split alignment, or
+    ;; equally cheap but with a DIFFERENT alignment (the merged Myers decides
+    ;; with more context, so its tie-break is the better guess at the global
+    ;; one). Fixpoint: restart the scan after each drop (neighbours changed).
+    ;; The left gap of run r+1 IS the right gap of run r (same rectangle), so
+    ;; the left runs/D are carried forward in $lRc/$lD (leftValid=0 forces a
+    ;; fresh computation at the scan start). This saves one Myers call per run.
+    ;; Scratch slots are 8 KiB each inside the changes buffer (0x26D0000),
+    ;; which $render rebuilds from scratch afterwards. Gap D is <= ~128, so
+    ;; run lists stay far below the 1024-entry slot capacity.
+    (block $paretoDone
+      (loop $pareto
+        (local.set $changed (i32.const 0))
+        (local.set $r (i32.const 0))
+        (local.set $gi (i32.const 0)) ;; $gi doubles as leftValid (0/1)
+        (block $scanDone
+          (loop $scan
+            (br_if $scanDone (i32.ge_u (local.get $r) (local.get $nRuns)))
+            (local.set $x (i32.load (i32.add (i32.const 0x71C0000) (i32.mul (local.get $r) (i32.const 12)))))
+            (local.set $y (i32.load (i32.add (i32.const 0x71C0000) (i32.add (i32.mul (local.get $r) (i32.const 12)) (i32.const 4)))))
+            (local.set $len (i32.load (i32.add (i32.const 0x71C0000) (i32.add (i32.mul (local.get $r) (i32.const 12)) (i32.const 8)))))
+            ;; prevEnd (peA,peB): (0,0) or previous run's end
+            (if (i32.eqz (local.get $r))
+              (then (local.set $peA (i32.const 0)) (local.set $peB (i32.const 0)))
+              (else
+                (local.set $peA (i32.add (i32.load (i32.add (i32.const 0x71C0000) (i32.mul (i32.sub (local.get $r) (i32.const 1)) (i32.const 12)))) (i32.load (i32.add (i32.const 0x71C0000) (i32.add (i32.mul (i32.sub (local.get $r) (i32.const 1)) (i32.const 12)) (i32.const 8))))))
+                (local.set $peB (i32.add (i32.load (i32.add (i32.const 0x71C0000) (i32.add (i32.mul (i32.sub (local.get $r) (i32.const 1)) (i32.const 12)) (i32.const 4)))) (i32.load (i32.add (i32.const 0x71C0000) (i32.add (i32.mul (i32.sub (local.get $r) (i32.const 1)) (i32.const 12)) (i32.const 8))))))))
+            ;; nextStart (nsA,nsB): (n,m) or next run's start
+            (if (i32.eq (i32.add (local.get $r) (i32.const 1)) (local.get $nRuns))
+              (then (local.set $nsA (local.get $n)) (local.set $nsB (local.get $m)))
+              (else
+                (local.set $nsA (i32.load (i32.add (i32.const 0x71C0000) (i32.mul (i32.add (local.get $r) (i32.const 1)) (i32.const 12)))))
+                (local.set $nsB (i32.load (i32.add (i32.const 0x71C0000) (i32.add (i32.mul (i32.add (local.get $r) (i32.const 1)) (i32.const 12)) (i32.const 4)))))))
+            ;; left gap: fresh at scan start, else carried from previous right.
+            ;; The carried left lives in the right slot (0x26D2000); copy it to
+            ;; the left slot (0x26D0000) so $splitRuns reads left+right correctly.
+            (if (i32.eqz (local.get $gi))
+              (then
+                (local.set $lRc (call $gapRuns
+                  (i32.add (local.get $a) (i32.mul (local.get $peA) (i32.const 4))) (i32.sub (local.get $x) (local.get $peA))
+                  (i32.add (local.get $b) (i32.mul (local.get $peB) (i32.const 4))) (i32.sub (local.get $y) (local.get $peB))
+                  (i32.const 0x26D0000)))
+                (if (i32.lt_s (local.get $lRc) (i32.const 0))
+                  (then (return (i32.const -2))))
+                (local.set $lD (call $runsD (i32.const 0x26D0000) (local.get $lRc))))
+              (else
+                ;; copy carried right runs (0x26D2000) into the left slot
+                (local.set $lRc (local.get $rRc))
+                (local.set $lD (local.get $rD))
+                (memory.copy (i32.const 0x26D0000) (i32.const 0x26D2000) (i32.mul (local.get $lRc) (i32.const 8)))))
+            (local.set $rRc (call $gapRuns
+              (i32.add (local.get $a) (i32.mul (i32.add (local.get $x) (local.get $len)) (i32.const 4))) (i32.sub (local.get $nsA) (i32.add (local.get $x) (local.get $len)))
+              (i32.add (local.get $b) (i32.mul (i32.add (local.get $y) (local.get $len)) (i32.const 4))) (i32.sub (local.get $nsB) (i32.add (local.get $y) (local.get $len)))
+              (i32.const 0x26D2000)))
+            (local.set $mRc (call $gapRuns
+              (i32.add (local.get $a) (i32.mul (local.get $peA) (i32.const 4))) (i32.sub (local.get $nsA) (local.get $peA))
+              (i32.add (local.get $b) (i32.mul (local.get $peB) (i32.const 4))) (i32.sub (local.get $nsB) (local.get $peB))
+              (i32.const 0x26D4000)))
+            (if (i32.or (i32.lt_s (local.get $rRc) (i32.const 0)) (i32.lt_s (local.get $mRc) (i32.const 0)))
+              (then (return (i32.const -2))))
+            (local.set $rD (call $runsD (i32.const 0x26D2000) (local.get $rRc)))
+            (local.set $mD (call $runsD (i32.const 0x26D4000) (local.get $mRc)))
+            (local.set $drop (i32.const 0))
+            (if (i32.lt_u (local.get $mD) (i32.add (local.get $lD) (local.get $rD)))
+              (then (local.set $drop (i32.const 1)))
+              (else
+                (if (i32.eq (local.get $mD) (i32.add (local.get $lD) (local.get $rD)))
+                  (then
+                    (local.set $sRc (call $splitRuns (i32.const 0x26D0000) (local.get $lRc) (local.get $len) (i32.const 0x26D2000) (local.get $rRc) (i32.const 0x26D6000)))
+                    (if (i32.eqz (call $runsEq (i32.const 0x26D4000) (local.get $mRc) (i32.const 0x26D6000) (local.get $sRc)))
+                      (then (local.set $drop (i32.const 1))))))))
+            (if (local.get $drop)
+              (then
+                ;; delete run r: shift runs r+1..nRuns-1 down by 12 bytes
+                (local.set $gi (local.get $r))
+                (block $shDone
+                  (loop $sh
+                    (br_if $shDone (i32.ge_u (i32.add (local.get $gi) (i32.const 1)) (local.get $nRuns)))
+                    (i32.store (i32.add (i32.const 0x71C0000) (i32.mul (local.get $gi) (i32.const 12))) (i32.load (i32.add (i32.const 0x71C0000) (i32.mul (i32.add (local.get $gi) (i32.const 1)) (i32.const 12)))))
+                    (i32.store (i32.add (i32.const 0x71C0000) (i32.add (i32.mul (local.get $gi) (i32.const 12)) (i32.const 4))) (i32.load (i32.add (i32.const 0x71C0000) (i32.add (i32.mul (i32.add (local.get $gi) (i32.const 1)) (i32.const 12)) (i32.const 4)))))
+                    (i32.store (i32.add (i32.const 0x71C0000) (i32.add (i32.mul (local.get $gi) (i32.const 12)) (i32.const 8))) (i32.load (i32.add (i32.const 0x71C0000) (i32.add (i32.mul (i32.add (local.get $gi) (i32.const 1)) (i32.const 12)) (i32.const 8)))))
+                    (local.set $gi (i32.add (local.get $gi) (i32.const 1)))
+                    (br $sh)))
+                (local.set $nRuns (i32.sub (local.get $nRuns) (i32.const 1)))
+                (local.set $changed (i32.const 1))
+                (br $scanDone)))
+            ;; no drop: carry this right gap forward as the next left gap
+            (local.set $gi (i32.const 1))
+            (local.set $r (i32.add (local.get $r) (i32.const 1)))
+            (br $scan)))
+        (br_if $paretoDone (i32.eqz (local.get $changed)))
+        (br $pareto)))
+    ;; final assembly: gap Myers between runs + keeps, into $runs
+    (local.set $outRc (i32.const 0))
+    (local.set $pa (i32.const 0)) (local.set $pb (i32.const 0))
+    (local.set $r (i32.const 0))
+    (block $asDone
+      (loop $as
+        (br_if $asDone (i32.ge_u (local.get $r) (local.get $nRuns)))
+        (local.set $x (i32.load (i32.add (i32.const 0x71C0000) (i32.mul (local.get $r) (i32.const 12)))))
+        (local.set $y (i32.load (i32.add (i32.const 0x71C0000) (i32.add (i32.mul (local.get $r) (i32.const 12)) (i32.const 4)))))
+        (local.set $len (i32.load (i32.add (i32.const 0x71C0000) (i32.add (i32.mul (local.get $r) (i32.const 12)) (i32.const 8)))))
+        ;; gap (pa,pb) -> (x,y)
+        (local.set $grc (call $gapRuns
+          (i32.add (local.get $a) (i32.mul (local.get $pa) (i32.const 4))) (i32.sub (local.get $x) (local.get $pa))
+          (i32.add (local.get $b) (i32.mul (local.get $pb) (i32.const 4))) (i32.sub (local.get $y) (local.get $pb))
+          (i32.const 0x26B0000)))
+        (if (i32.lt_s (local.get $grc) (i32.const 0)) (then (return (i32.const -2))))
+        (local.set $gi (i32.const 0))
+        (block $cpDone
+          (loop $cp
+            (br_if $cpDone (i32.ge_u (local.get $gi) (local.get $grc)))
+            (local.set $outRc (call $appendRun (local.get $runs) (local.get $outRc)
+              (i32.load (i32.add (i32.const 0x26B0000) (i32.mul (local.get $gi) (i32.const 8))))
+              (i32.load (i32.add (i32.const 0x26B0000) (i32.add (i32.mul (local.get $gi) (i32.const 8)) (i32.const 4))))))
+            (local.set $gi (i32.add (local.get $gi) (i32.const 1)))
+            (br $cp)))
+        (local.set $outRc (call $appendRun (local.get $runs) (local.get $outRc) (i32.const 0) (local.get $len)))
+        (local.set $pa (i32.add (local.get $x) (local.get $len)))
+        (local.set $pb (i32.add (local.get $y) (local.get $len)))
+        (local.set $r (i32.add (local.get $r) (i32.const 1)))
+        (br $as)))
+    ;; tail gap (pa,pb) -> (n,m)
+    (local.set $grc (call $gapRuns
+      (i32.add (local.get $a) (i32.mul (local.get $pa) (i32.const 4))) (i32.sub (local.get $n) (local.get $pa))
+      (i32.add (local.get $b) (i32.mul (local.get $pb) (i32.const 4))) (i32.sub (local.get $m) (local.get $pb))
+      (i32.const 0x26B0000)))
+    (if (i32.lt_s (local.get $grc) (i32.const 0)) (then (return (i32.const -2))))
+    (local.set $gi (i32.const 0))
+    (block $cp2Done
+      (loop $cp2
+        (br_if $cp2Done (i32.ge_u (local.get $gi) (local.get $grc)))
+        (local.set $outRc (call $appendRun (local.get $runs) (local.get $outRc)
+          (i32.load (i32.add (i32.const 0x26B0000) (i32.mul (local.get $gi) (i32.const 8))))
+          (i32.load (i32.add (i32.const 0x26B0000) (i32.add (i32.mul (local.get $gi) (i32.const 8)) (i32.const 4))))))
+        (local.set $gi (i32.add (local.get $gi) (i32.const 1)))
+        (br $cp2)))
+    (local.get $outRc))
+
   ;; Diff one case (raw JSON-escaped ranges) and append its JSON string (no quotes) to out.
   ;; Returns new out pointer, or a negative error.
   (func $diffCase (param $oS i32) (param $oE i32) (param $nS i32) (param $nE i32) (param $out i32) (result i32)
@@ -703,10 +1221,19 @@
                 (i32.store (i32.const 0x2690004) (local.get $midN))
                 (local.set $rc (i32.const 1)))
               (else
-                (local.set $rc (call $myers
+                ;; v3: anchor path first; -2 means "cannot handle", fall back to full Myers.
+                (local.set $rc (call $anchorDiff
                   (i32.add (i32.const 0x2210000) (i32.mul (local.get $prefix) (i32.const 4))) (local.get $midN)
                   (i32.add (i32.const 0x2250000) (i32.mul (local.get $prefix) (i32.const 4))) (local.get $midM)
+                  (local.get $nextId)
                   (i32.const 0x2690000)))
+                (if (i32.eq (local.get $rc) (i32.const -2))
+                  (then
+                    (local.set $rc (call $myers
+                      (i32.add (i32.const 0x2210000) (i32.mul (local.get $prefix) (i32.const 4))) (local.get $midN)
+                      (i32.add (i32.const 0x2250000) (i32.mul (local.get $prefix) (i32.const 4))) (local.get $midM)
+                      (i32.const 0x2690000)))
+                    (if (i32.lt_s (local.get $rc) (i32.const 0)) (then (return (local.get $rc))))))
                 (if (i32.lt_s (local.get $rc) (i32.const 0)) (then (return (local.get $rc))))))))))
     ;; full runs at 0x26B0000: [keep prefix] + mid + [keep suffix]
     (local.set $i (i32.const 0))

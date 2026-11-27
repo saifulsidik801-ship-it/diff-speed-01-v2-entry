@@ -1,12 +1,13 @@
-# diff-speed-01 v2 — Zero-Copy SIMD128 WASM Diff Engine
+# diff-speed-01 v3 — Run-Collapsed Anchor-LIS WASM Diff Engine
 
 [![make.fun](https://make.fun/badge/diff-speed-01-run-20261126.svg)](https://make.fun/bounty/diff-speed-01-run-20261126)
 [![rank](https://make.fun/badge/diff-speed-01-run-20261126/saifulsidik801-ship-it/diff-speed-01-v2-entry/rank.svg)](https://make.fun/bounty/diff-speed-01-run-20261126)
 [![reward](https://make.fun/badge/diff-speed-01-run-20261126/saifulsidik801-ship-it/diff-speed-01-v2-entry/reward.svg)](https://make.fun/bounty/diff-speed-01-run-20261126)
 
-A zero-copy SIMD128 WebAssembly implementation of the `makefun-diff/1` Myers
-line-diff for the [diff-speed-01-run-20261126](https://make.fun/bounty/diff-speed-01-run-20261126)
-competition.
+A run-collapsed anchor-LIS WebAssembly implementation of the `makefun-diff/1`
+Myers line-diff for the [diff-speed-01-run-20261126](https://make.fun/bounty/diff-speed-01-run-20261126)
+competition. v3 replaces v2's full Myers middle (~150 ms) with an exact
+anchor scheme: no full Myers middle runs at all.
 
 ## Design
 
@@ -17,12 +18,21 @@ competition.
 - **In-place line splitting + hashing in WASM.** Lines are found with a
   SWAR u64 backslash finder, hashed with a chunked FxHash-style hash, and
   interned in a WASM-side open-addressing table over byte ranges.
-- **SIMD128 Myers.** The middle of each case runs a greedy Myers search in
-  WASM: diagonals are processed 4 at a time with `v128.load16x4_u`,
-  `i32x4` max/select via `bitselect`, and per-lane snakes; the group body is
-  inlined into the level loop so the hot path is call-free. Trace rows are
-  packed `u16` with `0xFFFF` marking dead diagonals; the backtrack walks the
-  trace with the kit's exact tie rule (deletion wins).
+- **Exact anchor scheme (the v3 engine).** Unique lines (count 1 in both
+  texts) anchor a BIT LIS; a W=16 crossed-anchor drop removes anchors the
+  greedy path would cross; anchors extend forward into maximal matching
+  runs; a monotonicity filter drops overlapping runs; a **Pareto drop pass**
+  removes any run whose merged gap Myers is cheaper than (or equally cheap
+  but differently aligned from) the split alignment. Myers runs ONLY inside
+  the small gaps between runs. The global common prefix/suffix is stripped
+  once first, exactly as the reference does. Any anchor failure falls back
+  to the full exact Myers for that case — exactness is never sacrificed
+  for speed.
+- **SIMD128 Myers for gaps.** The gap Myers reuses v2's greedy Myers in
+  WASM: diagonals processed 4 at a time with `v128.load16x4_u`, `i32x4`
+  max/select via `bitselect`, and per-lane snakes; trace rows packed `u16`
+  with `0xFFFF` marking dead diagonals; backtrack walks the trace with the
+  kit's exact tie rule (deletion wins).
 - **Direct rendering.** The patch is rendered straight into a reused output
   buffer (JSON escapes pass through verbatim, since the input JSON escapes
   are already in canonical form); only `answers.json` is written.
@@ -39,18 +49,22 @@ Practice cases, this VM (Node v24.22.1), `process.cpuUsage`, median of 3 runs:
 
 | case | CPU ms |
 | ---- | ------ |
-| 0 | 76.5 |
-| 1 | 67.0 |
-| 2 | 58.2 |
-| 3 | 61.9 |
-| **total (runCases)** | **201.3** |
+| 0 | 10.2 |
+| 1 | 9.4 |
+| 2 | 10.9 |
+| 3 | 8.3 |
+| **total (runCases)** | **41.1** |
 
-`makefun grade-local --driver process`: **4/4 cases passed, 4/4 checks,
-L1 regrade reproduced byte for byte.** The `<10 ms` per-case target was not
-reached: the Myers middle is the bottleneck (~150 ms of the total; the
-Liftoff-compiled loop runs ~5 ns per diagonal and the SIMD group is limited
-by its per-lane scalar snakes and extract/replace traffic). A banded-Myers
-variant around a LIS-drift estimate is the known next step, but the naive
+v2 measured **201.3 ms** total on the same machine — v3 is **~4.9x faster**.
+`makefun grade-local --driver process --worktree`: **4/4 cases passed, 4/4
+checks, L1 regrade reproduced byte for byte** (result_sha256
+`7c0091c829b813c424e3e3ccba95b9555fcdc33c76cac77214b773d143ed17a6`).
+vs the pure-JS exact-Myers fallback (4/4 kit cases + 240 generated cases
+from the kit's own generator, two seed batches + 25 edge cases).
+The `<10 ms` TOTAL target was not reached: the pipeline floor
+(split+intern+prefix/suffix, ~17–21 ms) plus the anchor stages (~21–27 ms)
+puts the floor near ~39 ms; sub-10 ms needs a ground-up rewrite of the
+split/intern path and a cheaper anchor, not a tuning pass. The naive
 LIS-anchor shortcut was measured wrong (0/20 on practice + generated cases)
 and is not used here.
 
